@@ -42,6 +42,7 @@ import random
 import time
 from dataclasses import dataclass
 from typing import Any
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -65,6 +66,74 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+# ============================================================================
+# Anchor states helpers (for reserved replay slots)
+# ============================================================================
+
+def goal_state_list(n: int, *, one_indexed: bool = False) -> list[int]:
+    """Return the sorted pancake state as a plain Python list."""
+    start = 1 if one_indexed else 0
+    return list(range(start, start + n))
+
+
+def prefix_flip_state(state: Sequence[int], k: int) -> list[int]:
+    """Return a new state produced by reversing the first k pancakes."""
+    values = list(state)
+    return list(reversed(values[:k])) + values[k:]
+
+
+def build_pancake_anchor_states(n: int, *, one_indexed: bool = False):
+    """Build exact low-distance anchor states and targets.
+    
+    Returns:
+        states:  [goal, flip_2(goal), flip_3(goal), ..., flip_n(goal)]
+        targets: [0.0,  1.0,          1.0,          ..., 1.0]
+    """
+    goal = goal_state_list(n, one_indexed=one_indexed)
+    states = [goal]
+    targets = [0.0]
+    for k in range(2, n + 1):
+        states.append(prefix_flip_state(goal, k))
+        targets.append(1.0)
+    return states, targets
+
+def reserved_anchor_count(n: int) -> int:
+    """Return how many replay slots are needed for goal + one-flip anchors."""
+    return int(n)
+
+
+def next_replay_write_positions_reserved(
+    write: int,
+    count: int,
+    capacity: int,
+    *,
+    reserved: int,
+) -> tuple[list[int], int]:
+    """Return ring-buffer write positions while preserving reserved slots.
+    
+    The first `reserved` positions, [0, reserved), are never returned for 
+    normal replay writes. Normal data uses only [reserved, capacity).
+    """
+    if reserved >= capacity:
+        raise ValueError(f"reserved ({reserved}) must be < capacity ({capacity})")
+    if count < 0:
+        raise ValueError(f"count must be >= 0, got {count}")
+    
+    normal_capacity = capacity - reserved
+    if normal_capacity <= 0:
+        raise ValueError("no non-reserved replay slots available")
+    
+    write = int(write)
+    if write < reserved or write >= capacity:
+        write = reserved
+    
+    positions: list[int] = []
+    for _ in range(count):
+        positions.append(write)
+        offset = (write - reserved + 1) % normal_capacity
+        write = reserved + offset
+    return positions, write
 
 
 def goal_state(n: int, *, device: str | torch.device | None = None) -> torch.Tensor:
@@ -540,6 +609,7 @@ class SourceWeightedReplayBuffer:
     ) -> None:
         self.capacity = int(capacity)
         self.n = n
+        self.reserved_anchor_count = reserved_anchor_count(n) if n is not None else 0  # НОВОЕ
         self.source_weights = source_weights or {
             "anchor": 2,
             "walk_curriculum": 3.0,
@@ -565,7 +635,7 @@ class SourceWeightedReplayBuffer:
         self._keys: list[tuple[int, ...] | None] = [None] * self.capacity
         self._index: dict[tuple[int, ...], int] = {}
         self._size = 0
-        self._write = 0
+        self._write = self.reserved_anchor_count  # ИЗМЕНЕНО: начинаем писать после зарезервированных слотов
         self._step = 0
         self._weight_cache: torch.Tensor | None = None
         self._weight_cache_step = -1
@@ -672,7 +742,14 @@ class SourceWeightedReplayBuffer:
         if new_indices:
             new_idxs = [i for i, _ in new_indices]
             new_keys = [k for _, k in new_indices]
-            write_positions = [(self._write + j) % self.capacity for j in range(len(new_idxs))]
+            
+            write_positions, self._write = next_replay_write_positions_reserved(
+                self._write,
+                len(new_idxs),
+                self.capacity,
+                reserved=self.reserved_anchor_count,
+            )
+            
             for pos in write_positions:
                 self._evict_position(pos)
             self._states[write_positions] = x[new_idxs]
@@ -684,7 +761,7 @@ class SourceWeightedReplayBuffer:
             for pos, key in zip(write_positions, new_keys, strict=True):
                 self._keys[pos] = key
                 self._index[key] = pos
-            self._write = (self._write + len(new_idxs)) % self.capacity
+            # self._write уже обновлён в next_replay_write_positions_reserved
             self._size = min(self._size + len(new_idxs), self.capacity)
             self._step += len(new_idxs)
 
@@ -735,6 +812,7 @@ class SourceWeightedReplayBuffer:
         return states, targets, weights, sampled_source_ids
 
     def save(self, path: str) -> None:
+        """Save replay buffer including reserved anchor slots."""
         torch.save({
             'states': self._states[:self._size],
             'targets': self._targets[:self._size],
@@ -745,29 +823,123 @@ class SourceWeightedReplayBuffer:
             'size': self._size,
             'write': self._write,
             'step': self._step,
+            'reserved_anchor_count': self.reserved_anchor_count,  # НОВОЕ
         }, path)
 
     def load(self, path: str) -> None:
-        data = torch.load(path)
+        """Load replay buffer including reserved anchor slots.
+        
+        After loading, verifies that anchor states are present and correct.
+        If anchors are missing, corrupted, or have low confidence, reseeds them.
+        """
+        data = torch.load(path, map_location='cpu')
         self._allocate(data['states'].shape[1])
         self._size = data['size']
         self._write = data['write']
         self._step = data['step']
+        
+        # Восстанавливаем reserved_anchor_count из сохранённых данных
+        # Если в старых чекпоинтах этого поля нет, вычисляем его
+        self.reserved_anchor_count = data.get('reserved_anchor_count', self.n if self.n else 0)
+        
+        # Загружаем данные буфера
         self._states[:self._size] = data['states']
         self._targets[:self._size] = data['targets']
         self._confidence[:self._size] = data['confidence']
         self._priorities[:self._size] = data['priorities']
         self._source_ids[:self._size] = data['source_ids']
         self._steps[:self._size] = data['steps']
-        # восстановить _keys и _index
+        
+        # Восстанавливаем _keys и _index
         self._keys = [None] * self.capacity
         self._index.clear()
         for i in range(self._size):
             key = tuple(int(v) for v in self._states[i].tolist())
             self._keys[i] = key
             self._index[key] = i
+        
+        # Проверяем наличие и корректность якорей в зарезервированных слотах
+        need_reseed = False
+        
+        if self.reserved_anchor_count > 0:
+            anchor_source_id = self._source_to_id.get("anchor", -1)
+            reserved = self.reserved_anchor_count
+            
+            # Проверка 1: достаточно ли размера буфера
+            if self._size < reserved:
+                print(f"[ReplayBuffer] Buffer size {self._size} < reserved {reserved}, reseeding anchors...")
+                need_reseed = True
+            else:
+                # Проверка 2: якоря в правильных слотах [0, reserved)?
+                source_ids_slice = self._source_ids[:reserved]
+                anchor_mask = (source_ids_slice == anchor_source_id)
+                
+                if not anchor_mask.all():
+                    print(f"[ReplayBuffer] Only {anchor_mask.sum()}/{reserved} anchor slots have correct source_id, reseeding...")
+                    need_reseed = True
+                else:
+                    # Проверка 3: таргеты корректны (goal=0.0, neighbors=1.0)?
+                    # Сравниваем с expected targets из build_pancake_anchor_states
+                    states_list, expected_targets = build_pancake_anchor_states(self.n, one_indexed=False)
+                    targets_slice = self._targets[:reserved]
+                    
+                    # Проверяем, что таргеты совпадают (с допуском для float)
+                    expected_tensor = torch.tensor(expected_targets, dtype=torch.float32)
+                    targets_match = torch.allclose(targets_slice, expected_tensor, atol=1e-5)
+                    
+                    if not targets_match:
+                        print(f"[ReplayBuffer] Anchor targets corrupted, reseeding...")
+                        need_reseed = True
+                    else:
+                        # Проверка 4: confidence достаточно высокая (>= 9.0)?
+                        confidence_slice = self._confidence[:reserved]
+                        min_confidence = confidence_slice.min().item()
+                        
+                        if min_confidence < 9.0:
+                            print(f"[ReplayBuffer] Anchor confidence too low (min={min_confidence:.1f}), reseeding...")
+                            need_reseed = True
+                        else:
+                            print(f"[ReplayBuffer] Anchors verified: {reserved} slots in [0, {reserved}), confidence={min_confidence:.1f}")
+        
+        # Перезаписываем якоря, если они отсутствуют или повреждены
+        if need_reseed:
+            self.seed_anchors()
 
+    def seed_anchors(self, confidence: float = 10.0) -> None:
+        """Initialize reserved anchor slots with exact low-distance states.
+        
+        This writes directly to the first `reserved_anchor_count` slots,
+        bypassing the normal ring buffer logic.
+        """
+        if self._states is None or self.n is None:
+            raise RuntimeError("Replay buffer not allocated. Call add() first.")
+        reserved = self.reserved_anchor_count
+        if reserved == 0:
+            return
+        states, targets = build_pancake_anchor_states(self.n, one_indexed=False)
+        source_id = self._source_to_id["anchor"]
+        # Записываем в зарезервированные слоты [0, reserved)
+        for i in range(reserved):
+            self._evict_position(i)
+            
+            state_tensor = torch.tensor(states[i], dtype=torch.long)
+            self._states[i] = state_tensor
+            self._targets[i] = float(targets[i])
+            self._confidence[i] = float(confidence)
+            self._priorities[i] = 1.0
+            self._source_ids[i] = source_id
+            self._steps[i] = 0
+            
+            key = tuple(states[i])
+            self._keys[i] = key
+            self._index[key] = i
+        
+        # Обновляем размер буфера
+        self._size = max(self._size, reserved)
+        self._invalidate()
+        print(f"Seeded {reserved} anchor states in reserved slots [0, {reserved})")
 
+    
 # ============================================================================
 # Transformer encoder
 # ============================================================================
@@ -1528,24 +1700,33 @@ def train_model(model: PancakeRLModel, config: TrainConfig, checkpoint_path: str
     model = model.to(device)
     target_model = model.make_target_copy().to(device)
     target_model.eval()
+    
     replay = SourceWeightedReplayBuffer(capacity=config.replay_capacity, n=config.n, validate_states=config.validate_states)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler('cuda', enabled=bool(config.amp and device.type == "cuda"))
-
+    
+    # Резервируем слоты для якорей (выделяем память)
+    replay._allocate(config.n)
+    start_iteration = 0
     if os.path.exists(checkpoint_path):
         checkpoint = torch.load(checkpoint_path, map_location=device)
         model.load_state_dict(checkpoint['model_state'])
         target_model.load_state_dict(checkpoint['target_state'])
         optimizer.load_state_dict(checkpoint['optimizer_state'])
         start_iteration = checkpoint['iteration'] + 1
-    
+        
         replay_path = checkpoint.get('replay_path')
         if replay_path and os.path.exists(replay_path):
             replay.load(replay_path)
+            # Гарантируем, что якоря корректны, в правильных слотах и с высоким приоритетом
+            replay.seed_anchors()
         else:
-            print(f"Предупреждение: файл буфера '{replay_path}' не найден. Создаём новый пустой буфер.")
-            # replay уже инициализирован пустым в начале функции
-        print(f"Загружен чекпойнт. Продолжаем с итерации {start_iteration}")
+            print(f"Предупреждение: файл буфера '{replay_path}' не найден.")
+            # Добавляем якоря при пустом буфере
+            replay.seed_anchors()
+    else:
+        # Добавляем якоря при старте с нуля
+        replay.seed_anchors()
     
     total_iterations = config.iterations
     remaining = total_iterations - start_iteration
@@ -1723,7 +1904,7 @@ def main() -> dict[str, Any]:
 
         # --- Проверка доступных сохранений ---
         full_ckpt = "/marimo/save_for_n100_RL/checkpoint_n100_iter8400_len97.pt"          # полный чекпоинт (веса, оптимизатор, буфер)
-        weights_only = "/marimo ?.pt"  # только веса модели
+        weights_only = None  # только веса модели, можно добавить путь
 
         if os.path.exists(full_ckpt):
             print(f"Загружен полный чекпоинт: {full_ckpt}")
